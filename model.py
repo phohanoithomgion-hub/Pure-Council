@@ -257,7 +257,7 @@ class GatedDeltaNet(nn.Module):
         return x * torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + eps)
 
     def _run_conv_with_seq(self, qkv, seq_ids):
-        B, T, C = qkv.shape
+        _, T, C = qkv.shape
         k = self.conv_size
         if k <= 1 or self.conv1d is None:
             valid = (seq_ids >= 0).unsqueeze(-1).to(qkv.dtype)
@@ -638,17 +638,6 @@ class GatedDeltaNet(nn.Module):
         return self._core(x, state=state, seq_idx=seq_idx, attention_mask=attention_mask, return_state=return_state)
 
 
-class SwiGLUFFN(nn.Module):
-    def __init__(self, d_model, hidden_dim):
-        super().__init__()
-        self.gate_proj = nn.Linear(d_model, hidden_dim, bias=False)
-        self.up_proj = nn.Linear(d_model, hidden_dim, bias=False)
-        self.down_proj = nn.Linear(hidden_dim, d_model, bias=False)
-
-    def forward(self, x):
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
-
-
 class Engram(nn.Module):
     def __init__(self, d_model=512, num_heads=4, table_size=50000, mem_dim=64, max_ngram=3):
         super().__init__()
@@ -684,7 +673,7 @@ class Engram(nn.Module):
         return h
 
     def forward(self, x, input_ids, T_out=None, seq_idx=None, attention_mask=None, is_decode=False):
-        B, T_in, D = x.shape
+        B, T_in, _ = x.shape
         T_out = T_out if T_out is not None else T_in
         T_ng = input_ids.shape[1]
         use_compact = (not is_decode) and (attention_mask is not None) and (T_ng > 0)
@@ -754,7 +743,7 @@ class Engram(nn.Module):
 
 
 class HybridMoELayer(nn.Module):
-    def __init__(self, d_model=768, num_t1=3, t2_rank=32, num_t2_heads=4,
+    def __init__(self, d_model=512, num_t1=3, t2_rank=32, num_t2_heads=4,
                  num_prototypes=8, use_checkpoint=False, config=None):
         super().__init__()
         self.num_t1 = num_t1
@@ -808,9 +797,11 @@ class HybridMoELayer(nn.Module):
 
 
 class LiquidCfCLayer(nn.Module):
-    def __init__(self, d_model=768, hidden_dim=2048, use_checkpoint=False, config=None):
+    def __init__(self, d_model=512, hidden_dim=None, use_checkpoint=False, config=None):
         super().__init__()
         self.use_checkpoint = use_checkpoint
+        if hidden_dim is None:
+            hidden_dim = d_model * (getattr(config, "ffn_expansion", 4) if config else 4)
         self.backbone = nn.Sequential(
             nn.Linear(d_model, hidden_dim),
             nn.GELU(),
@@ -839,24 +830,27 @@ class LiquidCfCLayer(nn.Module):
 
 
 class MultiDimLayer(nn.Module):
-    def __init__(self, d_model=768, base_dim=2048, curvature=1.0, use_checkpoint=False, config=None):
+    def __init__(self, d_model=512, base_dim=None, curvature=1.0, use_checkpoint=False, config=None):
         super().__init__()
         self.use_checkpoint = use_checkpoint
+        if base_dim is None:
+            base_dim = d_model * (getattr(config, "ffn_expansion", 4) if config else 4)
+        mid_dim = max(d_model, base_dim // 2)
         self.base_dim = base_dim
         self.c = curvature
         self.sqrt_c = curvature ** 0.5
         self.eps = 1e-7
-        self.euclid = nn.Sequential(nn.Linear(d_model, 1024), nn.GELU(), nn.Linear(1024, base_dim))
-        self.hyper = nn.Sequential(nn.Linear(d_model, 1024), nn.GELU(), nn.Linear(1024, base_dim))
-        self.sph = nn.Sequential(nn.Linear(d_model, 1024), nn.GELU(), nn.Linear(1024, base_dim))
+        self.euclid = nn.Sequential(nn.Linear(d_model, mid_dim), nn.GELU(), nn.Linear(mid_dim, base_dim))
+        self.hyper = nn.Sequential(nn.Linear(d_model, mid_dim), nn.GELU(), nn.Linear(mid_dim, base_dim))
+        self.sph = nn.Sequential(nn.Linear(d_model, mid_dim), nn.GELU(), nn.Linear(mid_dim, base_dim))
         self.to_ball = nn.Linear(d_model, base_dim)
         self.from_ball = nn.Linear(base_dim, d_model)
         self.hyper_shift_raw = nn.Parameter(torch.zeros(base_dim))
         self.t_embed = nn.Embedding(32, 16)
         self.gate = nn.Sequential(
-            nn.Linear(base_dim * 3 + 16, 1024),
+            nn.Linear(base_dim * 3 + 16, mid_dim),
             nn.GELU(),
-            nn.Linear(1024, 3),
+            nn.Linear(mid_dim, 3),
             nn.Softmax(dim=-1),
         )
         self.out_proj = nn.Linear(base_dim * 3, d_model)
@@ -952,52 +946,25 @@ class MultiDimLayer(nn.Module):
 
 
 class HybridBlock(nn.Module):
-    def __init__(self, block_idx, d_model, d_model_thought, ffn_hidden_dim,
-                 num_heads, num_kv_heads, head_dim, window_size,
-                 delta_per_block=3, delta_num_k_heads=8, delta_num_v_heads=8,
-                 delta_head_dim=64, delta_conv_size=4, delta_chunk_size=64,
-                 delta_state_dtype="float32", use_checkpoint=False,
-                 attention_checkpoint=False, config=None):
+    def __init__(self, block_idx, d_model, ffn_expansion=4,
+                 num_heads=8, num_kv_heads=2, head_dim=64, window_size=512,
+                 delta_num_k_heads=8, delta_num_v_heads=8, delta_head_dim=64,
+                 delta_conv_size=4, delta_chunk_size=64, delta_state_dtype="float32",
+                 use_checkpoint=False, attention_checkpoint=False, config=None):
         super().__init__()
         self.block_idx = block_idx
-        self.delta_per_block = delta_per_block
+        self.use_gqa = (block_idx % 4 == 0)
+        self.ffn_kind = (block_idx // 4) % 3
         self.register_buffer("t_idx_buf", torch.tensor([block_idx % 32], dtype=torch.long), persistent=False)
 
-        self.attn_norm = nn.LayerNorm(d_model)
-        self.attn = GQAAttention(
-            d_model, num_heads, num_kv_heads, head_dim,
-            window_size=window_size, use_checkpoint=attention_checkpoint,
-        )
-
-        self.special_ffn_norm = nn.LayerNorm(d_model)
-        self.up_proj = nn.Linear(d_model, d_model_thought, bias=False)
-        kind = block_idx % 3
-        if kind == 0:
-            self.special_ffn = HybridMoELayer(
-                d_model_thought,
-                num_prototypes=getattr(config, "moe_num_prototypes", 8),
-                use_checkpoint=use_checkpoint,
-                config=config,
-            )
-        elif kind == 1:
-            self.special_ffn = LiquidCfCLayer(
-                d_model_thought,
-                hidden_dim=getattr(config, "dynamic_hidden", 2048),
-                use_checkpoint=use_checkpoint,
-                config=config,
+        self.mixer_norm = nn.LayerNorm(d_model)
+        if self.use_gqa:
+            self.mixer = GQAAttention(
+                d_model, num_heads, num_kv_heads, head_dim,
+                window_size=window_size, use_checkpoint=attention_checkpoint,
             )
         else:
-            self.special_ffn = MultiDimLayer(
-                d_model_thought,
-                base_dim=getattr(config, "multidim_base", 2048),
-                use_checkpoint=use_checkpoint,
-                config=config,
-            )
-        self.down_proj = nn.Linear(d_model_thought, d_model, bias=False)
-
-        self.delta_norms = nn.ModuleList([nn.LayerNorm(d_model) for _ in range(delta_per_block)])
-        self.delta_nets = nn.ModuleList([
-            GatedDeltaNet(
+            self.mixer = GatedDeltaNet(
                 d_model,
                 num_k_heads=delta_num_k_heads,
                 num_v_heads=delta_num_v_heads,
@@ -1007,91 +974,101 @@ class HybridBlock(nn.Module):
                 state_dtype=delta_state_dtype,
                 use_checkpoint=attention_checkpoint,
             )
-            for _ in range(delta_per_block)
-        ])
-        self.ffn_norms = nn.ModuleList([nn.LayerNorm(d_model) for _ in range(delta_per_block)])
-        self.ffns = nn.ModuleList([
-            SwiGLUFFN(d_model, ffn_hidden_dim) for _ in range(delta_per_block)
-        ])
 
-    def forward(self, x, past_attn_kv=None, delta_states=None, seq_idx=None,
-                attention_mask=None, past_seq_idx=None, q_pos=None, past_kv_pos=None,
+        self.ffn_norm = nn.LayerNorm(d_model)
+        ffn_hidden = d_model * ffn_expansion
+        if self.ffn_kind == 0:
+            self.ffn = HybridMoELayer(
+                d_model,
+                num_prototypes=getattr(config, "moe_num_prototypes", 8) if config else 8,
+                use_checkpoint=use_checkpoint,
+                config=config,
+            )
+        elif self.ffn_kind == 1:
+            self.ffn = LiquidCfCLayer(
+                d_model,
+                hidden_dim=ffn_hidden,
+                use_checkpoint=use_checkpoint,
+                config=config,
+            )
+        else:
+            self.ffn = MultiDimLayer(
+                d_model,
+                base_dim=ffn_hidden,
+                use_checkpoint=use_checkpoint,
+                config=config,
+            )
+
+    def forward(self, x, mixer_state=None, seq_idx=None, attention_mask=None,
+                past_seq_idx=None, q_pos=None, past_kv_pos=None,
                 return_cache=False, valid_mask=None):
         h = x
         vm = valid_mask.unsqueeze(-1).to(h.dtype) if valid_mask is not None else None
 
-        # 1. GQA
-        attn_out, new_attn_kv = self.attn(
-            self.attn_norm(h),
-            past_kv=past_attn_kv,
-            seq_idx=seq_idx,
-            attention_mask=attention_mask,
-            past_seq_idx=past_seq_idx,
-            q_pos=q_pos,
-            past_kv_pos=past_kv_pos,
-        )
-        if vm is not None:
-            attn_out = attn_out * vm
-        h = h + attn_out
-
-        # 2. Special FFN (HybridMoE / LiquidCfC / MultiDim)
-        sp_in = self.up_proj(self.special_ffn_norm(h))
-        if isinstance(self.special_ffn, LiquidCfCLayer):
-            sp_mid = self.special_ffn(sp_in, t=float(self.block_idx + 1))
-        elif isinstance(self.special_ffn, MultiDimLayer):
-            sp_mid = self.special_ffn(sp_in, t_idx=self.t_idx_buf)
+        m_in = self.mixer_norm(h)
+        if self.use_gqa:
+            m_out, new_mixer_state = self.mixer(
+                m_in,
+                past_kv=mixer_state,
+                seq_idx=seq_idx,
+                attention_mask=attention_mask,
+                past_seq_idx=past_seq_idx,
+                q_pos=q_pos,
+                past_kv_pos=past_kv_pos,
+            )
+            if not return_cache:
+                new_mixer_state = None
         else:
-            sp_mid = self.special_ffn(sp_in)
-        sp_out = self.down_proj(sp_mid)
-        if vm is not None:
-            sp_out = sp_out * vm
-        h = h + sp_out
-
-        # 3. 3x (GatedDeltaNet + FFN)
-        new_delta_states = [] if return_cache else None
-        for j in range(self.delta_per_block):
-            st_j = delta_states[j] if delta_states is not None else None
-            d_out, new_st_j = self.delta_nets[j](
-                self.delta_norms[j](h),
-                state=st_j,
+            m_out, new_mixer_state = self.mixer(
+                m_in,
+                state=mixer_state,
                 seq_idx=seq_idx,
                 attention_mask=attention_mask,
                 return_state=return_cache,
             )
-            if vm is not None:
-                d_out = d_out * vm
-            h = h + d_out
-            if return_cache:
-                new_delta_states.append(new_st_j)
 
-            f_out = self.ffns[j](self.ffn_norms[j](h))
-            if vm is not None:
-                f_out = f_out * vm
-            h = h + f_out
+        if vm is not None:
+            m_out = m_out * vm
+        h = h + m_out
 
-        return h, new_attn_kv, new_delta_states
+        f_in = self.ffn_norm(h)
+        if isinstance(self.ffn, LiquidCfCLayer):
+            f_out = self.ffn(f_in, t=float((self.block_idx % 12) + 1))
+        elif isinstance(self.ffn, MultiDimLayer):
+            f_out = self.ffn(f_in, t_idx=self.t_idx_buf)
+        else:
+            f_out = self.ffn(f_in)
+
+        if vm is not None:
+            f_out = f_out * vm
+        h = h + f_out
+
+        return h, new_mixer_state
 
 
 class CouncilBackbone(nn.Module):
-    def __init__(self, d_model=512, d_model_thought=768, num_layers=1, blocks_per_layer=12,
-                 vocab_size=50257, use_checkpoint=False, window_size=512,
-                 attention_checkpoint=None, config=None):
+    def __init__(self, d_model=512, num_layers=1, blocks_per_layer=12,
+                 ffn_expansion=4, vocab_size=50257, use_checkpoint=False,
+                 window_size=512, attention_checkpoint=None, config=None):
         super().__init__()
         if config is not None:
             d_model = config.d_model_backbone
-            d_model_thought = config.d_model_thought
             num_layers = getattr(config, "num_layers", 1)
             blocks_per_layer = getattr(config, "blocks_per_layer", 12)
+            ffn_expansion = getattr(config, "ffn_expansion", 4)
             vocab_size = config.vocab_size
             window_size = getattr(config, "sliding_window", window_size)
 
-        if blocks_per_layer % 3 != 0:
-            raise ValueError(f"blocks_per_layer ({blocks_per_layer}) must be divisible by 3 so the 3 special FFN types are split evenly")
+        if blocks_per_layer % 12 != 0:
+            raise ValueError(
+                f"blocks_per_layer ({blocks_per_layer}) must be a multiple of 12 "
+                "(4 blocks per special FFN type across 3 types, 1 GQA + 3 Delta per 4 blocks)"
+            )
 
         self.d_model = d_model
-        self.d_model_thought = d_model_thought
         self.num_layers = num_layers
         self.blocks_per_layer = blocks_per_layer
+        self.ffn_expansion = ffn_expansion
         self.total_blocks = num_layers * blocks_per_layer
         self.use_checkpoint = use_checkpoint
         self.attention_checkpoint = attention_checkpoint if attention_checkpoint is not None else use_checkpoint
@@ -1104,12 +1081,10 @@ class CouncilBackbone(nn.Module):
             mem_dim=getattr(config, "engram_mem_dim", 64) if config else 64,
         )
 
-        ffn_hidden_dim = getattr(config, "ffn_hidden_dim", d_model * 4) if config else d_model * 4
         g_heads = getattr(config, "global_num_heads", 8) if config else 8
         g_kv = getattr(config, "global_num_kv_heads", 2) if config else 2
         hd = getattr(config, "head_dim", d_model // g_heads) if config else (d_model // g_heads)
 
-        delta_per_block = getattr(config, "delta_layers_per_block", 3) if config else 3
         d_k_heads = getattr(config, "delta_num_k_heads", g_heads) if config else g_heads
         d_v_heads = getattr(config, "delta_num_v_heads", g_heads) if config else g_heads
         d_hd = getattr(config, "delta_head_dim", hd) if config else hd
@@ -1117,20 +1092,18 @@ class CouncilBackbone(nn.Module):
         d_chunk = getattr(config, "delta_chunk_size", 64) if config else 64
         d_state_dtype = getattr(config, "delta_state_dtype", "float32") if config else "float32"
 
-        inner_ckpt = bool(self.use_checkpoint is False and self.attention_checkpoint)
+        inner_ckpt = bool((not self.use_checkpoint) and self.attention_checkpoint)
         inner_sp_ckpt = False if self.use_checkpoint else bool(self.attention_checkpoint)
 
         self.blocks = nn.ModuleList([
             HybridBlock(
                 block_idx=i,
                 d_model=d_model,
-                d_model_thought=d_model_thought,
-                ffn_hidden_dim=ffn_hidden_dim,
+                ffn_expansion=ffn_expansion,
                 num_heads=g_heads,
                 num_kv_heads=g_kv,
                 head_dim=hd,
                 window_size=window_size,
-                delta_per_block=delta_per_block,
                 delta_num_k_heads=d_k_heads,
                 delta_num_v_heads=d_v_heads,
                 delta_head_dim=d_hd,
@@ -1326,8 +1299,7 @@ class CouncilBackbone(nn.Module):
             else:
                 new_past_seq_idx = None
 
-            attn_kvs = list(cache["attn_kvs"])
-            delta_states = list(cache["delta_states"])
+            mixer_states = list(cache["mixer_states"])
             new_seq_len = past_seq_len + T
         else:
             seq_idx = None
@@ -1376,8 +1348,7 @@ class CouncilBackbone(nn.Module):
             past_kv_pos = None
             past_seq_idx = None
             new_past_seq_idx = seq_idx[:, :T] if (want_cache and seq_idx is not None) else None
-            attn_kvs = [None] * self.total_blocks
-            delta_states = [None] * self.total_blocks
+            mixer_states = [None] * self.total_blocks
             new_seq_len = T
 
         track_cache = is_decode or want_cache
@@ -1394,8 +1365,7 @@ class CouncilBackbone(nn.Module):
                 def _run_block(inp, _blk=block):
                     return _blk(
                         inp,
-                        past_attn_kv=None,
-                        delta_states=None,
+                        mixer_state=None,
                         seq_idx=seq_idx,
                         attention_mask=attention_mask,
                         past_seq_idx=None,
@@ -1406,10 +1376,9 @@ class CouncilBackbone(nn.Module):
                     )[0]
                 x = checkpoint(_run_block, x, use_reentrant=True)
             else:
-                x, new_kv_i, new_ds_i = block(
+                x, new_ms_i = block(
                     x,
-                    past_attn_kv=attn_kvs[i],
-                    delta_states=delta_states[i],
+                    mixer_state=mixer_states[i],
                     seq_idx=seq_idx,
                     attention_mask=attention_mask,
                     past_seq_idx=past_seq_idx,
@@ -1419,16 +1388,14 @@ class CouncilBackbone(nn.Module):
                     valid_mask=valid_tok,
                 )
                 if track_cache:
-                    attn_kvs[i] = new_kv_i
-                    delta_states[i] = new_ds_i
+                    mixer_states[i] = new_ms_i
 
         x = self.norm(x)
 
         new_cache = None
         if want_cache:
             new_cache = {
-                "attn_kvs": attn_kvs,
-                "delta_states": delta_states,
+                "mixer_states": mixer_states,
                 "last_tokens": new_last_tokens,
                 "seq_len": new_seq_len,
                 "row_seq_lens": row_seq_lens_after,
@@ -1445,9 +1412,9 @@ class CouncilModel(nn.Module):
         self.config = config
         self.backbone = CouncilBackbone(
             d_model=config.d_model_backbone,
-            d_model_thought=config.d_model_thought,
             num_layers=getattr(config, "num_layers", 1),
             blocks_per_layer=getattr(config, "blocks_per_layer", 12),
+            ffn_expansion=getattr(config, "ffn_expansion", 4),
             vocab_size=config.vocab_size,
             use_checkpoint=getattr(config, "backbone_checkpoint", False),
             window_size=getattr(config, "sliding_window", 512),
