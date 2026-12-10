@@ -7,15 +7,10 @@ class CouncilConfig:
     d_model_backbone: int = 512
     num_layers: int = 1
     blocks_per_layer: int = 12
-    delta_layers_per_block: int = 3
+    ffn_expansion: int = 4
     vocab_size: int = 50257
 
-    d_model_thought: int = 768
-    ffn_hidden_dim: int = 2048
     moe_num_prototypes: int = 8
-    dynamic_hidden: int = 2048
-    multidim_base: int = 2048
-
     engram_table_size: int = 80000
     engram_mem_dim: int = 64
 
