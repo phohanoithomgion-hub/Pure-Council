@@ -95,8 +95,29 @@ def _safe_sdpa(q, k, v, attn_mask, mutate_mask=False):
     return torch.where(has_valid, out, torch.zeros_like(out))
 
 
+class RotaryEmbedding(nn.Module):
+    def __init__(self, dim, base=10000.0):
+        super().__init__()
+        self.dim = dim
+        self.base = float(base)
+        if dim > 0:
+            inv_freq = 1.0 / (self.base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+        else:
+            inv_freq = torch.empty(0, dtype=torch.float32)
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def forward(self, pos_ids):
+        if self.dim == 0:
+            return None, None
+        with torch.amp.autocast(device_type=pos_ids.device.type, enabled=False):
+            freqs = pos_ids.float().unsqueeze(-1) * self.inv_freq.float().view(1, 1, -1)
+            emb = torch.cat([freqs, freqs], dim=-1)
+            return emb.cos().unsqueeze(1), emb.sin().unsqueeze(1)
+
+
 class GQAAttention(nn.Module):
-    def __init__(self, d_model, num_heads, num_kv_heads, head_dim, window_size=None, use_checkpoint=False):
+    def __init__(self, d_model, num_heads, num_kv_heads, head_dim, window_size=None,
+                 rope_theta=10000.0, rope_partial_factor=1.0, use_checkpoint=False):
         super().__init__()
         self.d_model = d_model
         self.num_heads = num_heads
@@ -106,10 +127,33 @@ class GQAAttention(nn.Module):
         self.scale = head_dim ** -0.5
         self.window_size = window_size
         self.use_checkpoint = use_checkpoint
+
+        r_dim = int(head_dim * rope_partial_factor)
+        r_dim = r_dim - (r_dim % 2)
+        self.rotary_dim = max(0, min(r_dim, head_dim))
+        self.rotary = RotaryEmbedding(self.rotary_dim, base=rope_theta)
+
         self.q_proj = nn.Linear(d_model, num_heads * head_dim, bias=False)
         self.k_proj = nn.Linear(d_model, num_kv_heads * head_dim, bias=False)
         self.v_proj = nn.Linear(d_model, num_kv_heads * head_dim, bias=False)
         self.out_proj = nn.Linear(num_heads * head_dim, d_model, bias=False)
+
+    @staticmethod
+    def _rotate_half(x):
+        half = x.shape[-1] // 2
+        return torch.cat([-x[..., half:], x[..., :half]], dim=-1)
+
+    def _apply_rope(self, x, cos, sin):
+        if self.rotary_dim == 0 or cos is None:
+            return x
+        if self.rotary_dim == self.head_dim:
+            x_f = x.float()
+            out = x_f * cos + self._rotate_half(x_f) * sin
+            return out.to(x.dtype)
+        x_rot = x[..., :self.rotary_dim].float()
+        x_pass = x[..., self.rotary_dim:]
+        x_rot = x_rot * cos + self._rotate_half(x_rot) * sin
+        return torch.cat([x_rot.to(x.dtype), x_pass], dim=-1)
 
     def _expand_kv(self, k, v, B):
         if self.num_groups == 1:
@@ -121,15 +165,27 @@ class GQAAttention(nn.Module):
         return k_e, v_e
 
     def _core(self, x, past_kv=None, seq_idx=None, attention_mask=None,
-              past_seq_idx=None, q_pos=None, past_kv_pos=None):
+              past_seq_idx=None, q_pos=None, past_kv_pos=None, rope_pos=None):
         B, T, _ = x.shape
         q = self.q_proj(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(B, T, self.num_kv_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(B, T, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        past_len = 0
+
+        past_len = past_kv[0].shape[2] if past_kv is not None else 0
+
+        if self.rotary_dim > 0 and T > 0:
+            if rope_pos is not None:
+                r_pos = rope_pos.clamp(min=0)
+            elif q_pos is not None:
+                r_pos = q_pos.clamp(min=0)
+            else:
+                r_pos = torch.arange(past_len, past_len + T, device=x.device).unsqueeze(0)
+            cos, sin = self.rotary(r_pos)
+            q = self._apply_rope(q, cos, sin)
+            k = self._apply_rope(k, cos, sin)
+
         if past_kv is not None:
             past_k, past_v = past_kv
-            past_len = past_k.shape[2]
             k = torch.cat([past_k, k], dim=2)
             v = torch.cat([past_v, v], dim=2)
         new_kv = (k, v)
@@ -192,13 +248,14 @@ class GQAAttention(nn.Module):
         return self.out_proj(out), new_kv
 
     def forward(self, x, past_kv=None, seq_idx=None, attention_mask=None,
-                past_seq_idx=None, q_pos=None, past_kv_pos=None):
+                past_seq_idx=None, q_pos=None, past_kv_pos=None, rope_pos=None):
         if self.use_checkpoint and self.training and torch.is_grad_enabled() and past_kv is None and x.requires_grad:
             def _fn(inp):
-                return self._core(inp, None, seq_idx, attention_mask, None, q_pos, None)[0]
+                return self._core(inp, None, seq_idx, attention_mask, None, q_pos, None, rope_pos=rope_pos)[0]
             return checkpoint(_fn, x, use_reentrant=True), None
         return self._core(x, past_kv=past_kv, seq_idx=seq_idx, attention_mask=attention_mask,
-                          past_seq_idx=past_seq_idx, q_pos=q_pos, past_kv_pos=past_kv_pos)
+                          past_seq_idx=past_seq_idx, q_pos=q_pos, past_kv_pos=past_kv_pos,
+                          rope_pos=rope_pos)
 
 
 class RMSNormGated(nn.Module):
@@ -415,7 +472,7 @@ class GatedDeltaNet(nn.Module):
         out = torch.cat(out_chunks, dim=2)[:, :, :T, :]
         return out, S, cur_seq
 
-    def _core(self, x, state=None, seq_idx=None, attention_mask=None, return_state=False):
+    def _core(self, x, state=None, seq_idx=None, attention_mask=None, return_state=False, compact_needed=None):
         B, T, D = x.shape
         k_conv = self.conv_size
         if T == 0:
@@ -526,7 +583,11 @@ class GatedDeltaNet(nn.Module):
             vs = seq_cur >= 0
             valid = vs if valid is None else (valid & vs)
 
-        need_compact = (valid is not None) and (not valid.all().item())
+        if compact_needed is None:
+            need_compact = (valid is not None) and (not valid.all().item())
+        else:
+            need_compact = bool(compact_needed) and (valid is not None)
+
         if need_compact:
             real_pos = valid.long().cumsum(dim=1) - 1
             pos_safe = torch.where(valid, real_pos, torch.full_like(real_pos, T))
@@ -630,12 +691,13 @@ class GatedDeltaNet(nn.Module):
             new_state = (new_conv, S_final.to(self.state_dtype).detach(), new_conv_seq, seq_final)
         return out, new_state
 
-    def forward(self, x, state=None, seq_idx=None, attention_mask=None, return_state=False):
+    def forward(self, x, state=None, seq_idx=None, attention_mask=None, return_state=False, compact_needed=None):
         if self.use_checkpoint and self.training and torch.is_grad_enabled() and state is None and not return_state and x.requires_grad:
             def _fn(inp):
-                return self._core(inp, None, seq_idx, attention_mask, False)[0]
+                return self._core(inp, None, seq_idx, attention_mask, False, compact_needed=compact_needed)[0]
             return checkpoint(_fn, x, use_reentrant=True), None
-        return self._core(x, state=state, seq_idx=seq_idx, attention_mask=attention_mask, return_state=return_state)
+        return self._core(x, state=state, seq_idx=seq_idx, attention_mask=attention_mask,
+                          return_state=return_state, compact_needed=compact_needed)
 
 
 class Engram(nn.Module):
@@ -755,16 +817,14 @@ class HybridMoELayer(nn.Module):
         self.hyper_a_all = nn.Linear(d_model, num_t2_heads * d_model * self.head_rank)
         self.hyper_b_all = nn.Linear(d_model, num_t2_heads * self.head_rank * d_model)
         self.shared_expert = nn.Linear(d_model, d_model, bias=False)
-        self.norm = nn.LayerNorm(d_model)
         self.G = nn.Parameter(torch.randn(num_prototypes, d_model) * 0.02)
         self.conv_query = nn.Linear(d_model, d_model, bias=False)
         self.conv_key = nn.Linear(d_model, d_model, bias=False)
         self.conv_value = nn.Linear(d_model, d_model, bias=False)
         self.conv_gate = nn.Linear(d_model, 1)
         self.conv_scale = math.sqrt(d_model)
-        self.alpha = nn.Parameter(torch.full((1,), config.rezero_alpha_init if config else 0.0))
-        self.gamma = nn.Parameter(torch.full((d_model,), config.layerscale_gamma_init if config else 1e-4))
-        self.deepnorm_alpha = config.deepnorm_alpha if config else 1.0
+        self.alpha = nn.Parameter(torch.full((1,), config.rezero_alpha_init if config else 1.0))
+        self.gamma = nn.Parameter(torch.full((d_model,), config.layerscale_gamma_init if config else 1.0))
 
     @torch._dynamo.disable
     def _forward(self, h):
@@ -779,8 +839,7 @@ class HybridMoELayer(nn.Module):
         inter = F.gelu(inter)
         head_outs = torch.einsum("bthr,bthrd->bthd", inter, B_all)
         out_t2 = head_outs.sum(dim=2)
-        cur = out_t1 + out_t2 + self.shared_expert(h)
-        cur = cur * self.gamma
+        cur = (out_t1 + out_t2 + self.shared_expert(h)) * self.gamma
         q = self.conv_query(cur)
         k = self.conv_key(self.G)
         v = self.conv_value(self.G)
@@ -788,7 +847,7 @@ class HybridMoELayer(nn.Module):
         attn = torch.softmax(attn_logits, dim=-1)
         conv = attn @ v
         gate_conv = torch.sigmoid(self.conv_gate(cur))
-        return self.norm(self.deepnorm_alpha * h + self.alpha * cur + gate_conv * conv)
+        return self.alpha * (cur + gate_conv * conv)
 
     def forward(self, h):
         if self.use_checkpoint and self.training and torch.is_grad_enabled() and h.requires_grad:
@@ -808,10 +867,8 @@ class LiquidCfCLayer(nn.Module):
             nn.Linear(hidden_dim, d_model * 3),
         )
         self.w_tau = nn.Parameter(torch.full((d_model,), 1.0))
-        self.norm = nn.LayerNorm(d_model)
-        self.alpha = nn.Parameter(torch.full((1,), config.rezero_alpha_init if config else 0.0))
-        self.gamma = nn.Parameter(torch.full((d_model,), config.layerscale_gamma_init if config else 1e-4))
-        self.deepnorm_alpha = config.deepnorm_alpha if config else 1.0
+        self.alpha = nn.Parameter(torch.full((1,), config.rezero_alpha_init if config else 1.0))
+        self.gamma = nn.Parameter(torch.full((d_model,), config.layerscale_gamma_init if config else 1.0))
 
     def _forward(self, x, t):
         B, T, D = x.shape
@@ -819,9 +876,8 @@ class LiquidCfCLayer(nn.Module):
         f, g, h = fgh[:, :, 0], fgh[:, :, 1], fgh[:, :, 2]
         decay = F.softplus(self.w_tau) * torch.sigmoid(f)
         gate = torch.exp(-decay * t)
-        out = gate * g + (1 - gate) * h
-        out = out * self.gamma
-        return self.norm(self.deepnorm_alpha * x + self.alpha * out)
+        out = (gate * g + (1 - gate) * h) * self.gamma
+        return self.alpha * out
 
     def forward(self, x, t=1.0):
         if self.use_checkpoint and self.training and torch.is_grad_enabled() and x.requires_grad:
@@ -844,7 +900,7 @@ class MultiDimLayer(nn.Module):
         self.hyper = nn.Sequential(nn.Linear(d_model, mid_dim), nn.GELU(), nn.Linear(mid_dim, base_dim))
         self.sph = nn.Sequential(nn.Linear(d_model, mid_dim), nn.GELU(), nn.Linear(mid_dim, base_dim))
         self.to_ball = nn.Linear(d_model, base_dim)
-        self.from_ball = nn.Linear(base_dim, d_model)
+        self.from_ball = nn.Linear(base_dim, d_model, bias=False)
         self.hyper_shift_raw = nn.Parameter(torch.zeros(base_dim))
         self.t_embed = nn.Embedding(32, 16)
         self.gate = nn.Sequential(
@@ -854,10 +910,8 @@ class MultiDimLayer(nn.Module):
             nn.Softmax(dim=-1),
         )
         self.out_proj = nn.Linear(base_dim * 3, d_model)
-        self.norm = nn.LayerNorm(d_model)
-        self.alpha = nn.Parameter(torch.full((1,), config.rezero_alpha_init if config else 0.0))
-        self.gamma = nn.Parameter(torch.full((d_model,), config.layerscale_gamma_init if config else 1e-4))
-        self.deepnorm_alpha = config.deepnorm_alpha if config else 1.0
+        self.alpha = nn.Parameter(torch.full((1,), config.rezero_alpha_init if config else 1.0))
+        self.gamma = nn.Parameter(torch.full((d_model,), config.layerscale_gamma_init if config else 1.0))
 
     def _safe_norm(self, v):
         return (v * v).sum(dim=-1, keepdim=True).clamp(min=self.eps * self.eps).sqrt()
@@ -906,7 +960,8 @@ class MultiDimLayer(nn.Module):
         e_raw = self.euclid(h)
         hyp_delta_raw = self.hyper(h)
         sph_raw = self.sph(h)
-        h_ball = self._exp_0(self.to_ball(h).float())
+        h_ball = self._project_to_ball(self._exp_0(self.to_ball(h).float()))
+        h_tan_0 = self._log_0(h_ball)
         hyp_delta = self._exp_0(hyp_delta_raw.float())
         hyper_shift = self._exp_0(self.hyper_shift_raw.float())
         hyp_ball = self._mobius_add(h_ball, hyp_delta)
@@ -934,8 +989,8 @@ class MultiDimLayer(nn.Module):
         delta_ball = self.to_ball(delta).float()
         delta_pt = self._parallel_transport_0_to_x(delta_ball, h_ball)
         h_new_ball = self._exp_x(h_ball, delta_pt)
-        h_new = self.from_ball(self._log_0(h_new_ball).to(h.dtype))
-        return self.norm(h_new)
+        h_new_tan = self._log_0(h_new_ball)
+        return self.from_ball((h_new_tan - h_tan_0).to(h.dtype))
 
     def forward(self, h, t_idx=None):
         if t_idx is None:
@@ -948,6 +1003,7 @@ class MultiDimLayer(nn.Module):
 class HybridBlock(nn.Module):
     def __init__(self, block_idx, d_model, ffn_expansion=4,
                  num_heads=8, num_kv_heads=2, head_dim=64, window_size=512,
+                 rope_theta=10000.0, rope_partial_factor=1.0,
                  delta_num_k_heads=8, delta_num_v_heads=8, delta_head_dim=64,
                  delta_conv_size=4, delta_chunk_size=64, delta_state_dtype="float32",
                  use_checkpoint=False, attention_checkpoint=False, config=None):
@@ -961,7 +1017,10 @@ class HybridBlock(nn.Module):
         if self.use_gqa:
             self.mixer = GQAAttention(
                 d_model, num_heads, num_kv_heads, head_dim,
-                window_size=window_size, use_checkpoint=attention_checkpoint,
+                window_size=window_size,
+                rope_theta=rope_theta,
+                rope_partial_factor=rope_partial_factor,
+                use_checkpoint=attention_checkpoint,
             )
         else:
             self.mixer = GatedDeltaNet(
@@ -1000,8 +1059,8 @@ class HybridBlock(nn.Module):
             )
 
     def forward(self, x, mixer_state=None, seq_idx=None, attention_mask=None,
-                past_seq_idx=None, q_pos=None, past_kv_pos=None,
-                return_cache=False, valid_mask=None):
+                past_seq_idx=None, q_pos=None, past_kv_pos=None, rope_pos=None,
+                return_cache=False, valid_mask=None, compact_needed=None):
         h = x
         vm = valid_mask.unsqueeze(-1).to(h.dtype) if valid_mask is not None else None
 
@@ -1015,6 +1074,7 @@ class HybridBlock(nn.Module):
                 past_seq_idx=past_seq_idx,
                 q_pos=q_pos,
                 past_kv_pos=past_kv_pos,
+                rope_pos=rope_pos,
             )
             if not return_cache:
                 new_mixer_state = None
@@ -1025,6 +1085,7 @@ class HybridBlock(nn.Module):
                 seq_idx=seq_idx,
                 attention_mask=attention_mask,
                 return_state=return_cache,
+                compact_needed=compact_needed,
             )
 
         if vm is not None:
@@ -1084,6 +1145,8 @@ class CouncilBackbone(nn.Module):
         g_heads = getattr(config, "global_num_heads", 8) if config else 8
         g_kv = getattr(config, "global_num_kv_heads", 2) if config else 2
         hd = getattr(config, "head_dim", d_model // g_heads) if config else (d_model // g_heads)
+        rope_theta = getattr(config, "rope_theta", 10000.0) if config else 10000.0
+        rope_partial = getattr(config, "rope_partial_rotary_factor", 1.0) if config else 1.0
 
         d_k_heads = getattr(config, "delta_num_k_heads", g_heads) if config else g_heads
         d_v_heads = getattr(config, "delta_num_v_heads", g_heads) if config else g_heads
@@ -1104,6 +1167,8 @@ class CouncilBackbone(nn.Module):
                 num_kv_heads=g_kv,
                 head_dim=hd,
                 window_size=window_size,
+                rope_theta=rope_theta,
+                rope_partial_factor=rope_partial,
                 delta_num_k_heads=d_k_heads,
                 delta_num_v_heads=d_v_heads,
                 delta_head_dim=d_hd,
@@ -1163,6 +1228,24 @@ class CouncilBackbone(nn.Module):
         last_valid_pos = torch.where(valid_seq, pos_grid, torch.full_like(pos_grid, -1)).max(dim=1).values.clamp(min=0)
         active = seq_t[torch.arange(B, device=device), last_valid_pos]
         return torch.where(valid_seq.any(dim=1), active, torch.full_like(active, -1))
+
+    def _compute_packed_rope_pos(self, seq_idx, valid_tok, T, device):
+        B = seq_idx.shape[0]
+        if T == 0:
+            return torch.zeros(B, 0, device=device, dtype=torch.long)
+        seq_t = seq_idx[:, :T].to(torch.int32)
+        v_tok = valid_tok if valid_tok is not None else (seq_t >= 0)
+        idx_t = torch.arange(T, device=device).unsqueeze(0).expand(B, T)
+        seq_eff = torch.where(v_tok, seq_t, torch.full_like(seq_t, -1))
+        last_v_idx = torch.where(v_tok, idx_t, torch.zeros_like(idx_t)).cummax(dim=1).values
+        ff_seq = seq_eff.gather(1, last_v_idx)
+        prev_ff = F.pad(ff_seq[:, :-1], (1, 0), value=-999999)
+        is_seq_start = v_tok & (ff_seq != prev_ff)
+        start_idx = torch.where(is_seq_start, idx_t, torch.zeros_like(idx_t)).cummax(dim=1).values
+        cnt_cs = v_tok.long().cumsum(dim=1)
+        cnt_prev = F.pad(cnt_cs[:, :-1], (1, 0), value=0)
+        base_cnt = cnt_prev.gather(1, start_idx)
+        return torch.where(v_tok, cnt_cs - base_cnt - 1, torch.zeros_like(cnt_cs))
 
     def _extract_last_k_tokens(self, input_ids, token_mask, k, prev_last=None):
         B, _ = input_ids.shape
@@ -1274,16 +1357,28 @@ class CouncilBackbone(nn.Module):
                 "row_seq_lens",
                 torch.full((B,), past_seq_len, device=device, dtype=torch.long),
             )
+            rope_seq_lens_before = cache.get("rope_seq_lens", row_seq_lens_before)
+
             if am_cur is not None:
                 cur_q_pos = torch.where(
                     am_cur,
                     row_seq_lens_before.unsqueeze(1) + am_cur.long().cumsum(dim=1) - 1,
                     torch.full((B, T), -1, device=device, dtype=torch.long),
                 )
-                row_seq_lens_after = row_seq_lens_before + am_cur.long().sum(dim=1)
+                cur_rope_pos = torch.where(
+                    am_cur,
+                    rope_seq_lens_before.unsqueeze(1) + am_cur.long().cumsum(dim=1) - 1,
+                    torch.zeros((B, T), device=device, dtype=torch.long),
+                )
+                add_cnt = am_cur.long().sum(dim=1)
+                row_seq_lens_after = row_seq_lens_before + add_cnt
+                rope_seq_lens_after = rope_seq_lens_before + add_cnt
             else:
-                cur_q_pos = row_seq_lens_before.unsqueeze(1) + torch.arange(T, device=device).unsqueeze(0)
+                offs = torch.arange(T, device=device).unsqueeze(0)
+                cur_q_pos = row_seq_lens_before.unsqueeze(1) + offs
+                cur_rope_pos = rope_seq_lens_before.unsqueeze(1) + offs
                 row_seq_lens_after = row_seq_lens_before + T
+                rope_seq_lens_after = rope_seq_lens_before + T
 
             past_kv_pos = cache.get("attn_kv_pos", None)
             if past_kv_pos is None:
@@ -1301,6 +1396,7 @@ class CouncilBackbone(nn.Module):
 
             mixer_states = list(cache["mixer_states"])
             new_seq_len = past_seq_len + T
+            compact_needed = None
         else:
             seq_idx = None
             active_seq_ids = None
@@ -1345,11 +1441,25 @@ class CouncilBackbone(nn.Module):
                 row_seq_lens_after = torch.full((B,), T, device=device, dtype=torch.long)
                 full_kv_pos = torch.arange(T, device=device).unsqueeze(0).expand(B, T) if want_cache else None
 
+            if seq_idx is not None:
+                cur_rope_pos = self._compute_packed_rope_pos(seq_idx, valid_tok, T, device)
+                if want_cache and active_seq_ids is not None:
+                    act_mask = (seq_idx[:, :T] == active_seq_ids.view(B, 1)) & (active_seq_ids.view(B, 1) >= 0)
+                    if valid_tok is not None:
+                        act_mask = act_mask & valid_tok
+                    rope_seq_lens_after = act_mask.long().sum(dim=1)
+                else:
+                    rope_seq_lens_after = row_seq_lens_after
+            else:
+                cur_rope_pos = cur_q_pos.clamp(min=0) if cur_q_pos is not None else None
+                rope_seq_lens_after = row_seq_lens_after
+
             past_kv_pos = None
             past_seq_idx = None
             new_past_seq_idx = seq_idx[:, :T] if (want_cache and seq_idx is not None) else None
             mixer_states = [None] * self.total_blocks
             new_seq_len = T
+            compact_needed = (valid_tok is not None) and (not valid_tok.all().item())
 
         track_cache = is_decode or want_cache
         use_block_ckpt = (
@@ -1371,8 +1481,10 @@ class CouncilBackbone(nn.Module):
                         past_seq_idx=None,
                         q_pos=cur_q_pos,
                         past_kv_pos=None,
+                        rope_pos=cur_rope_pos,
                         return_cache=False,
                         valid_mask=valid_tok,
+                        compact_needed=compact_needed,
                     )[0]
                 x = checkpoint(_run_block, x, use_reentrant=True)
             else:
@@ -1384,8 +1496,10 @@ class CouncilBackbone(nn.Module):
                     past_seq_idx=past_seq_idx,
                     q_pos=cur_q_pos,
                     past_kv_pos=past_kv_pos,
+                    rope_pos=cur_rope_pos,
                     return_cache=track_cache,
                     valid_mask=valid_tok,
+                    compact_needed=compact_needed,
                 )
                 if track_cache:
                     mixer_states[i] = new_ms_i
@@ -1399,6 +1513,7 @@ class CouncilBackbone(nn.Module):
                 "last_tokens": new_last_tokens,
                 "seq_len": new_seq_len,
                 "row_seq_lens": row_seq_lens_after,
+                "rope_seq_lens": rope_seq_lens_after,
                 "attn_kv_pos": full_kv_pos,
                 "active_seq_ids": active_seq_ids,
                 "past_seq_idx": new_past_seq_idx,
@@ -1429,8 +1544,9 @@ class CouncilModel(nn.Module):
     def _init_weights(self):
         nn.init.normal_(self.backbone.embedding.weight, mean=0, std=0.02)
 
-    def forward(self, input_ids, labels=None, cache=None, return_cache=False,
-                cu_seqlens=None, attention_mask=None, return_loss_info=False):
+    def forward(self, input_ids, labels=None, num_recursion=None, cache=None,
+                return_cache=False, force_full_recursion=False, cu_seqlens=None,
+                attention_mask=None, return_loss_info=False):
         x, new_cache = self.backbone(
             input_ids,
             cache=cache,
@@ -1499,6 +1615,10 @@ class CouncilModel(nn.Module):
         if return_cache:
             return logits, loss, new_cache
         return logits, loss
+
+    @torch.no_grad()
+    def probe_recursion(self, input_ids, labels, max_rec=None, delta_loss_threshold=0.05):
+        return None
 
     @staticmethod
     def _apply_repetition_penalty(logits, generated_ids, penalty, attention_mask=None):
