@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 @dataclass
 class CouncilConfig:
-    d_model_backbone: int = 512
+    d_model_backbone: int = 384
     num_layers: int = 1
     blocks_per_layer: int = 12
     ffn_expansion: int = 4
@@ -21,6 +21,8 @@ class CouncilConfig:
     global_num_heads: int = 8
     global_num_kv_heads: int = 2
     head_dim: int = 64
+    rope_theta: float = 10000.0
+    rope_partial_rotary_factor: float = 1.0
 
     delta_num_k_heads: int = 8
     delta_num_v_heads: int = 8
@@ -43,7 +45,6 @@ class CouncilConfig:
 
     rezero_alpha_init: float = 1.0
     layerscale_gamma_init: float = 1.0
-    deepnorm_alpha: float = 1.0
     gradient_clip_norm: float = 1.0
 
     backbone_checkpoint: bool = True
